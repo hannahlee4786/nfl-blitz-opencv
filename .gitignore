@@ -7,11 +7,14 @@ __pycache__/
 .DS_Store
 *.mp4
 *.avi
+*.mov
 *.npz
 data/input/*
 !data/input/.gitkeep
 data/output/*
 !data/output/.gitkeep
+/Cut Clips/
 data/drive-download-*/
 data/labels/*.draft.json
-!data/calibration/*.npz
+# Existing calibration files remain tracked; new local calibration artifacts do not.
+data/calibration/*.preview.png

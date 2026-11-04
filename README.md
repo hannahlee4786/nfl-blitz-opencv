@@ -32,7 +32,9 @@ bash ml/run_pipeline.sh "data/input/YOUR_CLIP.mp4" data/output/myclip \
 
 `--team-names` is blue team first, then red. Without it the labels read Blue and Red.
 
-The clip needs a field calibration (see Field calibration below). Without one the script prints `FATAL: no field calibration` and exits 1.
+The clip needs a field calibration (see Field calibration below). A trusted
+calibrated clip can automatically initialize another cut from the same game.
+Without either one the script prints `FATAL: no field calibration` and exits 1.
 
 ## Field calibration
 
@@ -43,6 +45,29 @@ Player positions on the field come from a click calibration, not from automatic 
 ```
 
 Click the center of the painted 20, 30 and 40 yard numbers, left then right on each line, in the order shown. Options: `--frame N` to click on a clearer frame, `--yard-lines 40 50 F40` to click other numbers, `--far-half` when the lines are on the half away from the Cowboys end zone, `--swap-sides` when the camera faces the other end zone. This writes `data/calibration/YOUR_CLIP.npz` and a preview image; check that the grid sits on the yard lines.
+
+Turn the first trusted calibration into a generally named field reference:
+
+```bash
+.venv/bin/python -m fieldtrack.reference "Cut Clips/Clip 47.mov"
+```
+
+This stores the trusted frame and field coordinates in
+`data/calibration/field_reference.npz`; later commands do not need to know
+which clip supplied it. The normal pipeline finds it automatically whenever a
+target calibration is missing:
+
+```bash
+bash ml/run_pipeline.sh "Cut Clips/Clip 48.mov" data/output/clip48 \
+  --team-names Dallas,Tampa
+```
+
+The automatic initializer matches fixed turf, paint, and logo features with a
+full projective transform, so yard-line gaps are expected to shrink toward the
+horizon. RANSAC rejects players and other moving features, and the result is
+only saved when it also passes the painted-line residual check. Repeated yard
+lines cannot determine their own absolute number, which is why the automatic
+mode currently needs one trusted reference from the same field/game.
 
 `ml/run_pipeline.sh` and `pipeline/track_clip4.py` pick that file up on their own (or pass `--field-calibration path.npz`). `fieldtrack/` is the field tracker and top-down map from the `player-tracking` branch. The tracked field fit is then pinned to the painted yard lines on every frame (`fieldtrack/refine.py`), so drift cannot build up, and the fit is smoothed over time. Player positions in `x_yd` / `y_yd` are the measured values, not smoothed: smoothing did not improve accuracy against hand-labeled feet. `x_smooth` / `y_smooth` are a light 5-frame smoothing, and the map in the video is drawn from those. Frames with too little field in view (close-ups) keep the plain tracker fit and show as `STALE` in the video; their positions are less reliable.
 

@@ -6260,6 +6260,14 @@ if __name__ == "__main__":
         "--field-calibration", default=None,
         help=("Click calibration from python -m fieldtrack.calibrate. Default: "
               "data/calibration/<video name>.npz."))
+    parser.add_argument(
+        "--auto-field-reference", default=None,
+        help=("Reusable field reference bundle or trusted calibrated video. "
+              "Default: data/calibration/field_reference.npz."))
+    parser.add_argument(
+        "--auto-field-reference-calibration", default=None,
+        help=("Calibration for --auto-field-reference. Default: "
+              "data/calibration/<reference video name>.npz."))
     parser.add_argument("--stop-at", type=int, default=None, metavar="N",
                         help="Process only frames 0..N-1. Frame 0 stays the roster frame.")
     args = parser.parse_args()
@@ -6279,8 +6287,26 @@ if __name__ == "__main__":
             os.path.splitext(os.path.basename(args.video))[0] + ".npz")
         if os.path.exists(guess):
             FIELD_CALIBRATION = guess
+        else:
+            default_reference = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "data", "calibration", "field_reference.npz")
+            auto_reference = args.auto_field_reference or default_reference
+        if FIELD_CALIBRATION is None and os.path.exists(auto_reference):
+            from fieldtrack.autocalibrate import autocalibrate
+            result = autocalibrate(
+                args.video,
+                auto_reference,
+                args.auto_field_reference_calibration,
+                output=guess,
+            )
+            FIELD_CALIBRATION = str(result.output)
+            print(
+                f"field: auto-calibrated frame {result.frame_index} from "
+                f"the field reference; {result.match.inliers} feature "
+                f"inliers, line residual {result.line_residual:.2f}px")
     if FIELD_CALIBRATION:
-        print(f"field: click calibration {FIELD_CALIBRATION}")
+        print(f"field: calibration {FIELD_CALIBRATION}")
     WRITE_VIDEO = not args.no_video
     STOP_AT = args.stop_at
     PLAYER_BOXES = args.player_boxes
