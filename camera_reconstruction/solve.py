@@ -170,7 +170,7 @@ def _hold_edge(
     held = trusted
     frame = trusted + step
     while 0 <= frame < len(parameters) and abs(frame - trusted) <= COAST_FRAMES:
-        if parameters[frame, 2] <= 0.0 or parameters[frame, 4] <= 0.0:
+        if not _physically_plausible(parameters[frame]):
             break
         held = frame
         frame += step
@@ -184,6 +184,10 @@ def _smooth_parameters(
     raw: NDArray[np.float64],
     accepted: NDArray[np.bool_],
 ) -> NDArray[np.float64]:
+    trusted = np.flatnonzero(accepted)
+    if len(trusted) == 1:
+        return np.repeat(raw[trusted], len(raw), axis=0)
+
     weights = accepted.astype(np.float64)
     smoothed = np.zeros_like(raw)
     for column in range(raw.shape[1]):
@@ -196,9 +200,13 @@ def _smooth_parameters(
             np.where(accepted, values, 0.0), weights
         )
     smoothed[:, 3] = (smoothed[:, 3] + 180.0) % 360.0 - 180.0
-    trusted = np.flatnonzero(accepted)
     _hold_edge(smoothed, int(trusted[-1]), 1)
     _hold_edge(smoothed, int(trusted[0]), -1)
+    smoothed[:, 0] = np.clip(smoothed[:, 0], *X_LIMITS)
+    smoothed[:, 1] = np.clip(smoothed[:, 1], *Y_LIMITS)
+    smoothed[:, 2] = np.clip(smoothed[:, 2], *HEIGHT_LIMITS)
+    smoothed[:, 4] = np.clip(smoothed[:, 4], *TILT_LIMITS)
+    smoothed[:, 5] = np.clip(smoothed[:, 5], -MAX_ABS_ROLL, MAX_ABS_ROLL)
     return smoothed
 
 

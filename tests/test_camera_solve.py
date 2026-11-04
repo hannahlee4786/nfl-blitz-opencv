@@ -7,7 +7,7 @@ from camera_reconstruction.geometry import (
     parameters_to_pose,
     pose_homography,
 )
-from camera_reconstruction.solve import solve_camera_sequence
+from camera_reconstruction.solve import _smooth_parameters, solve_camera_sequence
 from camera_reconstruction.types import FieldCache
 
 
@@ -140,6 +140,52 @@ def test_lost_tail_coasts_for_ten_frames_then_holds():
 
     assert not np.allclose(xyz[20], xyz[19])
     assert np.allclose(xyz[30:], xyz[29])
+
+
+def test_single_accepted_pose_holds_stationary_through_stale_frames():
+    _, homographies = _path(4)
+    cache = _cache_from_field_homographies(
+        homographies,
+        ["fresh", "stale", "stale", "stale"],
+    )
+
+    result = solve_camera_sequence(cache, FRAME_SIZE, 30.0, ACTIVE_AREA)
+    parameters = np.asarray(
+        [
+            (
+                frame.camera_x_yd,
+                frame.camera_y_yd,
+                frame.camera_height_yd,
+                frame.pan_deg,
+                frame.tilt_deg,
+                frame.roll_deg,
+            )
+            for frame in result.frames
+        ]
+    )
+
+    assert np.allclose(parameters, parameters[0], atol=1e-8)
+    assert [frame.source for frame in result.frames] == [
+        "measured",
+        "filled",
+        "filled",
+        "filled",
+    ]
+
+
+def test_smoothed_and_coasted_poses_remain_inside_physical_bounds():
+    count = 20
+    raw = np.zeros((count, 6), dtype=np.float64)
+    raw[0] = (190.0, 26.0, 100.0, 175.0, 1.0, 0.0)
+    raw[1] = (210.0, 26.0, 100.0, 175.0, 89.0, 0.0)
+    accepted = np.zeros(count, dtype=bool)
+    accepted[:2] = True
+
+    smoothed = _smooth_parameters(raw, accepted)
+
+    assert np.all((-120.0 <= smoothed[:, 0]) & (smoothed[:, 0] <= 240.0))
+    assert np.all((0.5 <= smoothed[:, 2]) & (smoothed[:, 2] <= 150.0))
+    assert np.all((1.0 <= smoothed[:, 4]) & (smoothed[:, 4] <= 89.0))
 
 
 def test_detects_gradual_lens_zoom():

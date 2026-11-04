@@ -95,3 +95,33 @@ def test_preview_reports_video_writer_failure(tmp_path):
         write_camera_preview(
             video, output_directory_named_like_video, _sequence()
         )
+
+
+def test_preview_rejects_partial_encoded_output(tmp_path, monkeypatch):
+    video = tmp_path / "input.mp4"
+    output = tmp_path / "camera_preview.mp4"
+    _write_video(video)
+    real_writer = cv2.VideoWriter
+
+    class DroppingWriter:
+        def __init__(self, *args, **kwargs):
+            self.writer = real_writer(*args, **kwargs)
+            self.calls = 0
+
+        def isOpened(self):
+            return self.writer.isOpened()
+
+        def write(self, frame):
+            if self.calls == 0:
+                self.writer.write(frame)
+            self.calls += 1
+
+        def release(self):
+            self.writer.release()
+
+    monkeypatch.setattr(cv2, "VideoWriter", DroppingWriter)
+
+    with pytest.raises(RuntimeError, match="complete"):
+        write_camera_preview(video, output, _sequence())
+
+    assert not output.exists()

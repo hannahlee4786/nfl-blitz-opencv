@@ -74,4 +74,16 @@ def write_camera_preview(
         if temporary.exists():
             temporary.unlink()
         raise RuntimeError("Video writer did not produce the complete camera preview.")
+    verification = cv2.VideoCapture(str(temporary))
+    decoded = 0
+    encoded_size = (
+        int(verification.get(cv2.CAP_PROP_FRAME_WIDTH)),
+        int(verification.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+    )
+    while verification.read()[0]:
+        decoded += 1
+    verification.release()
+    if decoded != len(sequence.frames) or encoded_size != (2 * width, height):
+        temporary.unlink()
+        raise RuntimeError("Video writer did not produce the complete camera preview.")
     temporary.replace(output_path)

@@ -279,9 +279,12 @@ def build_camera_overview(
         raise ValueError("Camera overview dimensions must be positive.")
     parameters = _frame_parameters(sequence)
     poses = [parameters_to_pose(row, float(sequence.up_sign)) for row in parameters]
-    rotations = np.stack([pose[0] for pose in poses])
+    reflection = np.diag((1.0, 1.0, float(sequence.up_sign)))
+    rotations = np.stack([pose[0] @ reflection for pose in poses])
     translations = np.stack([pose[1] for pose in poses])
-    centers = np.stack([camera_center(*pose) for pose in poses])
+    centers = np.stack(
+        [camera_center(rotation, translation) for rotation, translation in zip(rotations, translations, strict=True)]
+    )
     matrices = tuple(
         camera_matrix(frame.focal_px, sequence.principal_point)
         for frame in sequence.frames

@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from camera_reconstruction.overview import (
     BACKGROUND_COLOR,
@@ -34,13 +35,13 @@ def _frame(index, x, *, source="measured", status="reliable"):
     )
 
 
-def _sequence(frames):
+def _sequence(frames, *, up_sign=1):
     return CameraSequence(
         frames=tuple(frames),
         frame_size=(1280, 720),
         fps=30.0,
         principal_point=(639.5, 359.5),
-        up_sign=1,
+        up_sign=up_sign,
         lens_changes=False,
     )
 
@@ -77,3 +78,13 @@ def test_rejected_extreme_pose_cannot_zoom_field_out_of_overview():
     assert np.count_nonzero(np.all(rejected_panel == BACKGROUND_COLOR, axis=2)) < 640 * 480 * 0.8
     assert np.isfinite(overview.camera_centers).all()
     assert np.max(np.abs(overview.camera_centers[:, :2])) < 300.0
+
+
+def test_mirrored_pose_is_displayed_above_the_field():
+    sequence = _sequence((_frame(0, 73.0),), up_sign=-1)
+
+    overview = build_camera_overview(sequence, size=(640, 480))
+    panel = render_camera_panel(overview, 0)
+
+    assert overview.camera_centers[0, 2] == pytest.approx(16.0, abs=1e-8)
+    assert np.any(np.all(panel == CAMERA_COLOR, axis=2))
