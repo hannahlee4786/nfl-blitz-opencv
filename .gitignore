@@ -15,3 +15,4 @@ data/output/*
 data/drive-download-*/
 data/labels/*.draft.json
 !data/calibration/*.npz
+reconstruction/

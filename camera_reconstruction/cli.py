@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import hashlib
 from pathlib import Path
 import sys
 
@@ -11,11 +12,18 @@ import cv2
 import numpy as np
 
 from .cache import load_field_cache
-from .export import export_camera_csv, export_camera_json
+from .export import (
+    SCHEMA_VERSION,
+    export_camera_csv,
+    export_camera_json,
+    load_camera_json,
+)
 from .preview import write_camera_preview
 from .solve import CameraSequence, solve_camera_sequence
 
 BAR_BRIGHTNESS = 40
+# Changing any of these changes the outputs, so it invalidates the cache.
+STAGE_FILES = ("cache.py", "geometry.py", "overview.py", "preview.py", "solve.py")
 
 
 @dataclass(frozen=True)
@@ -53,13 +61,51 @@ def inspect_video(path: Path, sample_count: int = 10) -> VideoMetadata:
     return VideoMetadata((width, height), fps, frame_count, active_area)
 
 
+@dataclass(frozen=True)
+class CameraStageResult:
+    sequence: CameraSequence
+    reused: bool
+
+
+def camera_fingerprint(video_path: Path, field_cache_path: Path) -> str:
+    """Identify everything that decides the solved camera poses."""
+
+    digest = hashlib.sha256()
+    digest.update(f"{SCHEMA_VERSION}:{Path(video_path).stat().st_size}".encode())
+    with np.load(field_cache_path, allow_pickle=False) as data:
+        digest.update(np.asarray(data["A"]).tobytes())
+        digest.update(np.asarray(data["status"]).tobytes())
+    for name in STAGE_FILES:
+        digest.update(Path(__file__).with_name(name).read_bytes())
+    return digest.hexdigest()
+
+
+def _reusable_sequence(output_dir: Path, fingerprint: str) -> CameraSequence | None:
+    if not all(
+        (output_dir / name).is_file()
+        for name in ("camera_poses.csv", "camera_preview.mp4", "camera_pose.json")
+    ):
+        return None
+    try:
+        return load_camera_json(output_dir / "camera_pose.json", fingerprint)
+    except ValueError:
+        return None
+
+
 def run_camera_stage(
     video_path: Path,
     field_cache_path: Path,
     output_dir: Path,
-) -> CameraSequence:
-    """Solve, export, and render the standalone camera reconstruction."""
+    *,
+    force: bool = False,
+) -> CameraStageResult:
+    """Solve, export, and render the camera, reusing a matching earlier run."""
 
+    fingerprint = camera_fingerprint(video_path, field_cache_path)
+    if not force:
+        cached = _reusable_sequence(output_dir, fingerprint)
+        if cached is not None:
+            return CameraStageResult(cached, reused=True)
     metadata = inspect_video(video_path)
     cache = load_field_cache(field_cache_path, expected_frames=metadata.frame_count)
     sequence = solve_camera_sequence(
@@ -69,15 +115,19 @@ def run_camera_stage(
         metadata.active_area,
     )
     output_dir.mkdir(parents=True, exist_ok=True)
+    pose_path = output_dir / "camera_pose.json"
+    pose_path.unlink(missing_ok=True)
     export_camera_csv(output_dir / "camera_poses.csv", sequence)
+    write_camera_preview(video_path, output_dir / "camera_preview.mp4", sequence)
+    # Written last: this file is what marks the run complete for the cache.
     export_camera_json(
-        output_dir / "camera_pose.json",
+        pose_path,
         str(video_path),
         metadata.frame_size,
         sequence,
+        fingerprint,
     )
-    write_camera_preview(video_path, output_dir / "camera_preview.mp4", sequence)
-    return sequence
+    return CameraStageResult(sequence, reused=False)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -87,16 +137,27 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--video", required=True, type=Path)
     parser.add_argument("--field-cache", required=True, type=Path)
     parser.add_argument("--out-dir", required=True, type=Path)
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Solve again even when the outputs already match these inputs.",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        sequence = run_camera_stage(args.video, args.field_cache, args.out_dir)
+        result = run_camera_stage(
+            args.video, args.field_cache, args.out_dir, force=args.force
+        )
     except Exception as error:  # CLI boundary turns tracebacks into actionable output.
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
+    if result.reused:
+        print(f"Reused solved camera poses in {args.out_dir}")
+        return 0
+    sequence = result.sequence
     measured = sum(frame.source == "measured" for frame in sequence.frames)
     rejected = sum(frame.source == "rejected" for frame in sequence.frames)
     filled = len(sequence.frames) - measured - rejected

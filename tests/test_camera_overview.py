@@ -7,9 +7,12 @@ from camera_reconstruction.overview import (
     FIELD_COLOR,
     PATH_COLOR,
     VIEW_COLOR,
+    _project,
     build_camera_overview,
+    ground_points_in_view,
     render_camera_panel,
 )
+from camera_reconstruction.geometry import parameters_to_pose
 from camera_reconstruction.solve import CameraPoseFrame, CameraSequence
 
 
@@ -88,3 +91,76 @@ def test_mirrored_pose_is_displayed_above_the_field():
 
     assert overview.camera_centers[0, 2] == pytest.approx(16.0, abs=1e-8)
     assert np.any(np.all(panel == CAMERA_COLOR, axis=2))
+
+
+def test_players_are_drawn_on_the_field_in_their_team_color():
+    overview = build_camera_overview(_sequence((_frame(0, 73.0),)), size=(640, 360))
+    color = (0, 0, 255)
+    x, y = 60.0, 26.0
+
+    bare = render_camera_panel(overview, 0)
+    panel = render_camera_panel(overview, 0, [(x, y, color)])
+
+    pixels, _ = _project(overview.projection, np.asarray([(x, y, 0.0)]))
+    column, row = np.round(pixels[0]).astype(int)
+    assert tuple(panel[row, column]) == color
+    assert tuple(bare[row, column]) != color
+
+
+def test_no_players_leaves_the_panel_unchanged():
+    overview = build_camera_overview(_sequence((_frame(0, 73.0),)), size=(640, 360))
+
+    assert np.array_equal(
+        render_camera_panel(overview, 0),
+        render_camera_panel(overview, 0, []),
+    )
+
+
+def test_player_outside_the_projection_does_not_break_the_panel():
+    overview = build_camera_overview(_sequence((_frame(0, 73.0),)), size=(640, 360))
+    eye = overview.projection[2]
+
+    panel = render_camera_panel(overview, 0, [(eye[0], eye[1], (0, 0, 255))])
+
+    assert panel.shape == (360, 640, 3)
+
+
+def test_ground_points_in_view_follow_the_camera_picture():
+    sequence = _sequence((_frame(0, 73.0),))
+    frame = sequence.frames[0]
+    target = (frame.target_x_yd, frame.target_y_yd)
+    behind = (frame.camera_x_yd + 30.0, frame.camera_y_yd)
+    far_to_one_side = (frame.target_x_yd, frame.target_y_yd + 200.0)
+
+    in_view = ground_points_in_view(sequence, 0, [target, behind, far_to_one_side])
+
+    assert in_view.tolist() == [True, False, False]
+
+
+def test_ground_points_in_view_accepts_a_frame_with_no_players():
+    assert ground_points_in_view(_sequence((_frame(0, 73.0),)), 0, []).tolist() == []
+
+
+def _handedness(points):
+    first, second, third = np.asarray(points, dtype=float)
+    return np.sign(np.cross(second - first, third - first))
+
+
+@pytest.mark.parametrize("up_sign", [1, -1])
+def test_panel_shows_the_field_with_the_same_handedness_as_the_gameplay(up_sign):
+    sequence = _sequence((_frame(0, 73.0),), up_sign=up_sign)
+    overview = build_camera_overview(sequence, size=(640, 480))
+    triangle = np.asarray(((60.0, 20.0, 0.0), (50.0, 20.0, 0.0), (55.0, 35.0, 0.0)))
+    frame = sequence.frames[0]
+
+    rotation, translation = parameters_to_pose(
+        np.asarray(
+            (frame.camera_x_yd + 10.0, frame.camera_y_yd, frame.camera_height_yd,
+             frame.pan_deg, frame.tilt_deg, frame.roll_deg)
+        ),
+        float(up_sign),
+    )
+    gameplay = (rotation @ triangle.T).T + translation
+    panel, _in_front = _project(overview.projection, triangle)
+
+    assert _handedness(panel) == _handedness(gameplay[:, :2] / gameplay[:, 2:3])

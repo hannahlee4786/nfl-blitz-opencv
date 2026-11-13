@@ -17,7 +17,7 @@ Blank cells are metrics that were not part of the recorded summary for that run.
 
 Caches and library download folders live under `${NFL_ML_HOME:-$ROOT/.nfl-ml}`. The scripts set `HF_HOME`, `HUGGINGFACE_HUB_CACHE`, and `YOLO_CONFIG_DIR` inside that directory. `NFL_ML_CACHE` defaults to `$NFL_ML_HOME/cache`.
 
-`ml/run_pipeline.sh` detects, embeds, associates, projects the boxes, and writes automatic team colors. A finished detection cache and a finished embedding cache are reused. The field script reuses `field.npz` when it is already in the output directory.
+`ml/run_pipeline.sh` detects, embeds, associates, tracks the field, solves the camera, projects the boxes, and writes automatic team colors. A finished detection cache and a finished embedding cache are reused. The field script reuses `field.npz` when it is already in the output directory.
 
 ```
 bash ml/run_pipeline.sh clip4 data/output/clip4

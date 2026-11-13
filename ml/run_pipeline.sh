@@ -1,6 +1,6 @@
 #!/bin/bash
-# Detect players, associate tracks, project them onto the field, and
-# calibrate team colors from the boxes.
+# Detect players, associate tracks, track the field, solve the camera, project
+# the players onto the field, and calibrate team colors from the boxes.
 # Usage: ml/run_pipeline.sh <clip4|clip64|video path> <out_dir> [extra track_clip4 args]
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -31,10 +31,24 @@ bash "$ROOT/ml/run_tracker.sh" "$TARGET" "$OUT/player_boxes.csv" "$MOTION"
 cd "$ROOT"
 export PYTHONUNBUFFERED=1
 set -o pipefail
-"$PY" pipeline/track_clip4.py \
-  --video "$VIDEO" \
-  --out-dir "$OUT" \
-  --player-boxes "$OUT/player_boxes.csv" \
-  --camera-motion "$MOTION" \
-  "$@" \
-  | awk 'BEGIN { bad = 0 } /^FATAL/ { bad = 1 } { print; fflush() } END { exit bad }'
+
+track_players() {
+  "$PY" pipeline/track_clip4.py \
+    --video "$VIDEO" \
+    --out-dir "$OUT" \
+    --player-boxes "$OUT/player_boxes.csv" \
+    --camera-motion "$MOTION" \
+    "$@" \
+    | awk 'BEGIN { bad = 0 } /^FATAL/ { bad = 1 } { print; fflush() } END { exit bad }'
+}
+
+# The camera is solved from field.npz, and the final video needs the camera.
+track_players --field-only "$@"
+CAMERA_ARGS=()
+if "$PY" -m camera_reconstruction \
+  --video "$VIDEO" --field-cache "$OUT/field.npz" --out-dir "$OUT"; then
+  CAMERA_ARGS=(--camera-pose "$OUT/camera_pose.json")
+else
+  echo "WARNING: no camera solve for this clip; writing the two-panel video." >&2
+fi
+track_players ${CAMERA_ARGS[@]+"${CAMERA_ARGS[@]}"} "$@"

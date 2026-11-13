@@ -199,3 +199,51 @@ def test_detects_gradual_lens_zoom():
     assert result.lens_changes
     assert np.allclose(solved[15:75], focals[15:75], rtol=0.015)
     assert result.frames[0].fov_deg > result.frames[-1].fov_deg
+
+
+def _sheared(homography):
+    """A field fit no real camera could produce, like a tracker losing the field."""
+    shear = np.asarray(((1.0, 0.35, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)))
+    return homography @ shear
+
+
+def test_fit_no_camera_can_explain_is_rejected_before_it_bends_the_path():
+    truth, homographies = _path(40)
+    homographies = homographies.copy()
+    for frame in (30, 31, 32):
+        homographies[frame] = _sheared(homographies[frame])
+    statuses = ["chained"] * 33 + ["stale"] * 7
+    cache = _cache_from_field_homographies(homographies, statuses)
+
+    result = solve_camera_sequence(cache, FRAME_SIZE, 30.0, ACTIVE_AREA)
+
+    assert [frame.source for frame in result.frames[29:33]] == [
+        "measured", "rejected", "rejected", "rejected",
+    ]
+    assert all(frame.confidence == 0.0 for frame in result.frames[30:])
+    assert result.frames[31].reprojection_error_px > 13.0
+    # The last good pose carries on instead of following the broken fits.
+    assert result.frames[-1].tilt_deg == pytest.approx(truth[29, 4], abs=0.5)
+    assert result.frames[-1].camera_height_yd == pytest.approx(truth[29, 2], abs=0.5)
+    assert abs(_angle_difference(result.frames[-1].pan_deg, truth[29, 3])) < 6.0
+
+
+def test_broken_fits_do_not_change_the_shared_lens():
+    _truth, homographies = _path(40)
+    homographies = homographies.copy()
+    for frame in range(30, 36):
+        homographies[frame] = _sheared(homographies[frame])
+    cache = _cache_from_field_homographies(homographies, ["chained"] * 40)
+
+    result = solve_camera_sequence(cache, FRAME_SIZE, 30.0, ACTIVE_AREA)
+
+    assert result.frames[0].focal_px == pytest.approx(FOCAL, rel=2e-3)
+
+
+def test_sequence_with_only_broken_fits_reports_failure():
+    _truth, homographies = _path(10)
+    broken = np.stack([_sheared(homography) for homography in homographies])
+    cache = _cache_from_field_homographies(broken, ["chained"] * 10)
+
+    with pytest.raises(RuntimeError, match="camera"):
+        solve_camera_sequence(cache, FRAME_SIZE, 30.0, ACTIVE_AREA)

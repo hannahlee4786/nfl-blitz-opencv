@@ -28,6 +28,10 @@ ZOOM_IMPROVEMENT = 0.30
 SMOOTHING = 2.0
 COAST_FRAMES = 10
 MAX_STEP_YARDS = 25.0
+# A field fit that no pinhole camera reproduces this closely, as a share of the
+# picture width, is a lost field rather than a measurement. On Clips 1, 2 and 4
+# good fits stay under 0.8% (about 10 px of 1356) and broken ones start at 1.2%.
+MAX_REPROJECTION_SHARE = 0.01
 
 # Deliberately generous limits: these reject numerical decompositions, not
 # unusual but possible game-camera moves around a 120 x 53.333 yard field.
@@ -131,6 +135,29 @@ def _fit_focals(
     if rms(varying) >= (1.0 - ZOOM_IMPROVEMENT) * rms(shared_values):
         return shared_values, False
     return _smooth_series(varying, np.ones(len(varying))), True
+
+
+def _fit_poses(
+    homographies: NDArray[np.float64],
+    frames: NDArray[np.int64],
+    focals: NDArray[np.float64],
+    principal_point: tuple[float, float],
+    frame_size: tuple[int, int],
+) -> tuple[list[tuple[NDArray[np.float64], NDArray[np.float64]] | None], NDArray[np.float64]]:
+    count = len(homographies)
+    errors = np.full(count, np.nan)
+    poses: list[tuple[NDArray[np.float64], NDArray[np.float64]] | None] = [None] * count
+    for frame in frames:
+        pose = fit_pose(
+            homographies[frame],
+            camera_matrix(focals[frame], principal_point),
+            frame_size,
+        )
+        if pose is None:
+            continue
+        rvec, translation, errors[frame] = pose
+        poses[frame] = (cv2.Rodrigues(rvec)[0], translation)
+    return poses, errors
 
 
 def _physically_plausible(parameters: NDArray[np.float64]) -> bool:
@@ -242,20 +269,18 @@ def solve_camera_sequence(
 
     count = len(homographies)
     raw = np.zeros((count, 6), dtype=np.float64)
-    errors = np.full(count, np.nan)
-    poses: list[tuple[NDArray[np.float64], NDArray[np.float64]] | None] = [None] * count
-    for frame in np.flatnonzero(measured):
-        pose = fit_pose(
-            homographies[frame],
-            camera_matrix(focals[frame], principal_point),
-            frame_size,
+    fit_frames = np.flatnonzero(measured)
+    poses, errors = _fit_poses(homographies, fit_frames, focals, principal_point, frame_size)
+    with np.errstate(invalid="ignore"):
+        explained = errors <= MAX_REPROJECTION_SHARE * picture_width
+    if explained.any() and not explained[measured].all():
+        # Broken fits must not steer the lens the good frames are solved with.
+        focals, lens_changes = _fit_focals(
+            homographies, explained, frame_size, principal_point, picture_width
         )
-        if pose is None:
-            continue
-        rvec, translation, errors[frame] = pose
-        poses[frame] = (cv2.Rodrigues(rvec)[0], translation)
+        poses, errors = _fit_poses(homographies, fit_frames, focals, principal_point, frame_size)
 
-    pose_indices = [index for index in np.flatnonzero(measured) if poses[index] is not None]
+    pose_indices = [index for index in np.flatnonzero(explained) if poses[index] is not None]
     if not pose_indices:
         raise RuntimeError("No measured field frame produced a usable camera pose.")
     signs = [find_up_sign(*poses[index]) for index in pose_indices]  # type: ignore[arg-type]

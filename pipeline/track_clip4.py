@@ -18,9 +18,12 @@ PROJECT_ROOT = os.path.dirname(PIPELINE_DIR)
 sys.path.insert(0, PIPELINE_DIR)
 sys.path.insert(0, PROJECT_ROOT)
 from project_players import detect_players
+from camera_reconstruction.cli import camera_fingerprint
+from camera_reconstruction.export import load_camera_json
+from camera_reconstruction.overview import build_camera_overview, render_camera_panel
 from fieldtrack.adapter import GOAL_LINE_X, field_homographies
 from fieldtrack.smooth import smooth_tracks
-from fieldtrack.topdown import TopDownField, auto_orientation
+from fieldtrack.topdown import TopDownField, auto_orientation, team_color
 from src.team_classifier import (ColorPrototype, build_color_prototype,
                                  classify_jersey_region, crop_region,
                                  load_calibration_report, prototype_distance)
@@ -47,6 +50,12 @@ MAP_ORIENTATION = "ccw"
 # published x_yd / y_yd are never smoothed.
 SMOOTH_WINDOW = 5
 _TOPDOWN = None
+# Stop after the field is tracked, so the camera can be solved from field.npz.
+FIELD_ONLY = False
+# camera_pose.json from python -m camera_reconstruction. None keeps two panels.
+CAMERA_POSE = None
+CAMERA_SEQUENCE = None
+_CAMERA_OVERVIEW = None
 TEAM_PROTOTYPES = None
 # External boxes CSV. None keeps the built-in detector and tracker.
 PLAYER_BOXES = None
@@ -5156,14 +5165,17 @@ def _auto_team_prototypes(video_path, boxes_path, team_names):
     }
 
 
-def render_aligned(frame, tracks, dets, status):
-    """Gameplay frame with boxes on the left, top-down field map on the right.
+def render_aligned(frame, tracks, dets, status, frame_index=None):
+    """Gameplay frame with boxes beside the top-down field map.
 
     The map is fieldtrack.topdown (from the player-tracking branch): a 120 x
     53.33 yard field drawn at the measured yard-number and hash positions,
     oriented to match the camera. Only the dots and trails move.
+
+    Without camera poses the panels are gameplay | map. With them they are
+    map | gameplay | camera, and frame_index picks the camera pose.
     """
-    global _TOPDOWN
+    global _TOPDOWN, _CAMERA_OVERVIEW
     h, w = frame.shape[:2]
     left = frame.copy()
     for d in dets:
@@ -5200,7 +5212,15 @@ def render_aligned(frame, tracks, dets, status):
             id=tr["id"], team=team, matched=True,
             position=(tr["pos"][0] + GOAL_LINE_X, tr["pos"][1]),
             history=[(x + GOAL_LINE_X, y) for x, y in tr["trail"]]))
-    return np.hstack([left, _TOPDOWN.render(shown)])
+    field_view = _TOPDOWN.render(shown)
+    if CAMERA_SEQUENCE is None:
+        return np.hstack([left, field_view])
+    panel_size = (left.shape[1], left.shape[0])
+    if _CAMERA_OVERVIEW is None or _CAMERA_OVERVIEW.size != panel_size:
+        _CAMERA_OVERVIEW = build_camera_overview(CAMERA_SEQUENCE, size=panel_size)
+    players = [(s.position[0], s.position[1], team_color(s)) for s in shown]
+    camera_view = render_camera_panel(_CAMERA_OVERVIEW, frame_index, players)
+    return np.hstack([field_view, left, camera_view])
 
 
 # ---------------------------------------------------------------- main
@@ -5271,13 +5291,39 @@ def main():
         print("FATAL: no field calibration. Run "
               f"python -m fieldtrack.calibrate \"{CLIP}\" once, or pass --field-calibration.")
         return
+    if FIELD_ONLY:
+        tracked_field(n_full)
+        return
     field_tracked_main(n_full)
+
+
+def _load_camera_poses():
+    """Read --camera-pose. False means the poses belong to other inputs."""
+    global CAMERA_SEQUENCE
+    if not CAMERA_POSE:
+        return True
+    try:
+        CAMERA_SEQUENCE = load_camera_json(
+            CAMERA_POSE, camera_fingerprint(CLIP, FIELD_CACHE))
+    except (OSError, ValueError) as error:
+        print(f"FATAL: cannot use camera poses: {error} Run "
+              "python -m camera_reconstruction again, or drop --camera-pose.")
+        return False
+    print(f"loaded camera poses from {CAMERA_POSE}")
+    return True
 
 
 def field_tracked_main(n_full):
     """Field positions from the click calibration and the fieldtrack tracker."""
-    from fieldtrack.adapter import field_homographies
     n = n_full if STOP_AT is None else min(n_full, max(0, int(STOP_AT)))
+    A, status = tracked_field(n_full)
+    if _load_camera_poses():
+        publish(n, A[:n], status[:n])
+
+
+def tracked_field(n_full):
+    """Every frame's field fit and status, from field.npz when it is current."""
+    from fieldtrack.adapter import field_homographies
     cache = FIELD_CACHE
     stamp = os.path.getmtime(FIELD_CALIBRATION)
     if os.path.exists(cache):
@@ -5285,15 +5331,14 @@ def field_tracked_main(n_full):
         if z["A"].shape[0] == n_full and float(z["stamp"]) == stamp:
             print(f"loaded field-tracked homographies from {cache}")
             _set_map_orientation(z["A"][0])
-            publish(n, list(z["A"])[:n], [str(x) for x in z["status"]][:n])
-            return
+            return list(z["A"]), [str(x) for x in z["status"]]
     print(f"tracking the field from {FIELD_CALIBRATION}", flush=True)
     A, status = field_homographies(CLIP, FIELD_CALIBRATION, n_full)
     print("status: " + ", ".join(
         f"{k}={status.count(k)}" for k in ("fresh", "chained", "stale")))
     np.savez(cache, A=np.stack(A), status=np.array(status), stamp=stamp)
     _set_map_orientation(A[0])
-    publish(n, A[:n], status[:n])
+    return A, status
 
 
 def _set_map_orientation(A0):
@@ -5972,7 +6017,7 @@ def render_external_boxes(n, A, status):
                 continue
             _frame_i, mapped, drawn = pending_draw[pending_i]
             pending_i += 1
-            combo = render_aligned(frame, mapped, drawn, status[i])
+            combo = render_aligned(frame, mapped, drawn, status[i], i)
             if i in SAMPLE_AT:
                 cv2.imwrite(f"{SAMPLE_DIR}/composite_{i:04d}.png", combo)
             if WRITE_VIDEO:
@@ -6187,7 +6232,7 @@ def render_pass(n, A, status):
                 round(float(tr["conf"]), 4),
             ])
         if WRITE_VIDEO or i in SAMPLE_AT:
-            combo = render_aligned(frame, active, active, status[i])
+            combo = render_aligned(frame, active, active, status[i], i)
             if i in SAMPLE_AT:
                 cv2.imwrite(f"{SAMPLE_DIR}/composite_{i:04d}.png", combo)
             if WRITE_VIDEO:
@@ -6262,6 +6307,13 @@ if __name__ == "__main__":
               "data/calibration/<video name>.npz."))
     parser.add_argument("--stop-at", type=int, default=None, metavar="N",
                         help="Process only frames 0..N-1. Frame 0 stays the roster frame.")
+    parser.add_argument(
+        "--field-only", action="store_true",
+        help="Write field.npz and stop, before any player work.")
+    parser.add_argument(
+        "--camera-pose", default=None,
+        help=("camera_pose.json from python -m camera_reconstruction. The "
+              "video becomes field map | gameplay | camera view."))
     args = parser.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
     CLIP = args.video
@@ -6283,6 +6335,11 @@ if __name__ == "__main__":
         print(f"field: click calibration {FIELD_CALIBRATION}")
     WRITE_VIDEO = not args.no_video
     STOP_AT = args.stop_at
+    FIELD_ONLY = args.field_only
+    CAMERA_POSE = args.camera_pose
+    if FIELD_ONLY:
+        main()
+        sys.exit(0)
     PLAYER_BOXES = args.player_boxes
     CAMERA_MOTION = None
     if args.camera_motion:

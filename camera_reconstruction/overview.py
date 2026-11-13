@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import cv2
@@ -29,6 +30,10 @@ VIEW_COLOR = (60, 190, 255)
 PATH_COLOR = (255, 0, 255)
 SHADOW_COLOR = (25, 60, 25)
 WARNING_COLOR = (255, 180, 35)
+PLAYER_OUTLINE_COLOR = (0, 0, 0)
+# Slack around the picture edge, as a share of its width, so a foot on the edge
+# still counts when the camera fit is a few pixels off.
+IN_VIEW_MARGIN = 0.02
 
 Projection = tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]
 
@@ -86,13 +91,22 @@ def _frame_parameters(sequence: CameraSequence) -> NDArray[np.float64]:
     return sanitized
 
 
-def _look_at(eye: NDArray[np.float64], target: NDArray[np.float64]) -> NDArray[np.float64]:
+def _look_at(
+    eye: NDArray[np.float64],
+    target: NDArray[np.float64],
+    up_sign: int,
+) -> NDArray[np.float64]:
+    """Aim the overview. up_sign keeps the field the same way round as the clip.
+
+    A clip's field coordinates can be a mirror image of the real field, which
+    the solver reports as up_sign -1. Without this, those clips draw backwards.
+    """
     forward = target - eye
     forward /= np.linalg.norm(forward)
     up = np.asarray((0.0, 0.0, 1.0))
     right = np.cross(forward, up)
     right /= np.linalg.norm(right)
-    return np.asarray((right, np.cross(forward, right), forward))
+    return np.asarray((up_sign * right, np.cross(forward, right), forward))
 
 
 def _project(
@@ -123,6 +137,7 @@ def _create_projection(
     centers: NDArray[np.float64],
     rotations: NDArray[np.float64],
     size: tuple[int, int],
+    up_sign: int,
 ) -> Projection:
     width, height = size
     scene = np.vstack((_ground_rectangle(0.0), centers))
@@ -144,7 +159,7 @@ def _create_projection(
     for _ in range(250):
         eye = target - distance * np.cos(elevation) * heading
         eye += np.asarray((0.0, 0.0, distance * np.sin(elevation)))
-        projection = (intrinsics, _look_at(eye, target), eye)
+        projection = (intrinsics, _look_at(eye, target, up_sign), eye)
         pixels, in_front = _project(projection, scene)
         if in_front.all() and (pixels > low).all() and (pixels < high).all():
             return projection
@@ -266,6 +281,61 @@ def _draw_label(panel: NDArray[np.uint8], lines: tuple[str, ...], color):
         cv2.putText(panel, line, (16, 31 + 24 * index), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
 
 
+def _draw_players(
+    panel: NDArray[np.uint8],
+    projection: Projection,
+    players: Sequence[tuple[float, float, tuple[int, int, int]]],
+) -> None:
+    ground = np.asarray([(x, y, 0.0) for x, y, _color in players])
+    pixels, in_front = _project(projection, ground)
+    radius = max(3, panel.shape[1] // 170)
+    for pixel, drawable, (_x, _y, color) in zip(pixels, in_front, players, strict=True):
+        if drawable and np.isfinite(pixel).all():
+            cv2.circle(panel, _pixel(pixel), radius + 1, PLAYER_OUTLINE_COLOR, -1, cv2.LINE_AA)
+            cv2.circle(panel, _pixel(pixel), radius, color, -1, cv2.LINE_AA)
+
+
+def ground_points_in_view(
+    sequence: CameraSequence,
+    index: int,
+    points: Sequence[tuple[float, float]],
+) -> NDArray[np.bool_]:
+    """Say which ground points (goal-line yards) this frame's pose can see."""
+
+    if not len(points):
+        return np.zeros(0, dtype=bool)
+    frame = sequence.frames[index]
+    rotation, translation = parameters_to_pose(
+        np.asarray(
+            (
+                frame.camera_x_yd + 10.0,
+                frame.camera_y_yd,
+                frame.camera_height_yd,
+                frame.pan_deg,
+                frame.tilt_deg,
+                frame.roll_deg,
+            )
+        ),
+        float(sequence.up_sign),
+    )
+    ground = np.asarray(points, dtype=np.float64)
+    field = np.column_stack((ground[:, 0] + 10.0, ground[:, 1], np.zeros(len(ground))))
+    camera_points = (rotation @ field.T).T + translation
+    in_front = camera_points[:, 2] > 0.0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        columns = sequence.principal_point[0] + frame.focal_px * camera_points[:, 0] / camera_points[:, 2]
+        rows = sequence.principal_point[1] + frame.focal_px * camera_points[:, 1] / camera_points[:, 2]
+    width = 2.0 * frame.focal_px * np.tan(np.radians(frame.fov_deg) / 2.0)
+    margin = IN_VIEW_MARGIN * width
+    center = sequence.principal_point[0]
+    return (
+        in_front
+        & (np.abs(columns - center) <= width / 2.0 + margin)
+        & (rows >= -margin)
+        & (rows <= sequence.frame_size[1] - 1.0 + margin)
+    )
+
+
 def build_camera_overview(
     sequence: CameraSequence,
     *,
@@ -293,7 +363,7 @@ def build_camera_overview(
         _follow_view_rays(matrix, rotation, translation, sequence.frame_size)
         for matrix, rotation, translation in zip(matrices, rotations, translations, strict=True)
     )
-    projection = _create_projection(centers, rotations, size)
+    projection = _create_projection(centers, rotations, size, sequence.up_sign)
     field_image = _draw_field(projection, size)
     camera_size = 0.06 * np.linalg.norm(projection[2] - centers.mean(axis=0))
     shadows = centers.copy()
@@ -301,8 +371,16 @@ def build_camera_overview(
     return CameraOverview(sequence, size, parameters, matrices, rotations, translations, centers, shadows, views, projection, field_image, float(camera_size))
 
 
-def render_camera_panel(overview: CameraOverview, index: int) -> NDArray[np.uint8]:
-    """Render one camera panel for use by standalone or combined videos."""
+def render_camera_panel(
+    overview: CameraOverview,
+    index: int,
+    players: Sequence[tuple[float, float, tuple[int, int, int]]] = (),
+) -> NDArray[np.uint8]:
+    """Render one camera panel for use by standalone or combined videos.
+
+    ``players`` are (x, y, BGR color) in full-field yards, the same coordinates
+    as the top-down map.
+    """
 
     if index < 0 or index >= len(overview.sequence.frames):
         raise IndexError("Camera overview frame index is out of range.")
@@ -335,12 +413,14 @@ def render_camera_panel(overview: CameraOverview, index: int) -> NDArray[np.uint
     for end in corner_ends:
         _polyline(panel, overview.projection, (overview.camera_centers[index], end), VIEW_COLOR, 1)
     _draw_camera(panel, overview, index, color)
+    if len(players):
+        _draw_players(panel, overview.projection, players)
     shown = overview.parameters[index]
     status_color = LINE_COLOR if frame.status == "reliable" else WARNING_COLOR
     _draw_label(
         panel,
         (
-            f"Frame {frame.frame_index} | camera ({shown[0] - 10.0:.1f}, {shown[1]:.1f}, {shown[2]:.1f}) yd",
+            f"Frame {frame.frame_index} | camera ({shown[0] - 10.0:.1f}, {shown[1]:.1f}, {shown[2]:.1f}) yd | fov {frame.fov_deg:.0f}",
             f"pan {shown[3]:+.0f} | tilt {shown[4]:.0f} | roll {shown[5]:+.1f} deg | {frame.status} / {frame.source}",
         ),
         status_color,
